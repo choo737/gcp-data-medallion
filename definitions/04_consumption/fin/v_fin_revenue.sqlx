@@ -1,0 +1,29 @@
+config {
+  type: "view",
+  database: bu_helpers.resolveBuTarget("bu_fin_curated_project", "bu_fin_curated_dataset").database,
+  schema: bu_helpers.resolveBuTarget("bu_fin_curated_project", "bu_fin_curated_dataset").schema,
+  disabled: !bu_helpers.resolveBuTarget("bu_fin_curated_project", "bu_fin_curated_dataset").enabled,
+  tags: ["consumption", "bu_fin"],
+  description: "Finance BU curated daily revenue view served via BigQuery sharing or pre-trusted Authorized Datasets.",
+  columns: {
+    order_date: "Order calendar date.",
+    currency_code: "ISO 4217 currency code.",
+    order_count: "Completed order count for the date and currency.",
+    gross_revenue: "Total gross order revenue before discounts.",
+    discount_total: "Total discounts applied.",
+    tax_total: "Total taxes collected.",
+    net_revenue: "Total net revenue after discounts.",
+    discount_rate: "Ratio of discount total to gross revenue."
+  }
+}
+
+SELECT
+  order_date,
+  currency_code,
+  order_count,
+  gross_revenue,
+  discount_total,
+  tax_total,
+  net_revenue,
+  SAFE_DIVIDE(discount_total, NULLIF(gross_revenue, 0)) AS discount_rate
+FROM ${ref("mart_daily_revenue")}

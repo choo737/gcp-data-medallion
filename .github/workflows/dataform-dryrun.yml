@@ -1,0 +1,221 @@
+name: Dataform Compilation Dry Run
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  offline-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Run offline hermetic tests
+        run: python3 -m unittest discover -s tests -v
+
+  dataform-compile-dryrun:
+    needs: offline-validate
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    environment: dev
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check Dataform dry-run environment variables
+        id: check_vars
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ENABLE_PR_WIF: ${{ vars.ENABLE_PR_WIF }}
+          GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+          GCP_WIF_SERVICE_ACCOUNT: ${{ vars.GCP_WIF_SERVICE_ACCOUNT }}
+          DATAFORM_REPO_PATH: ${{ vars.DATAFORM_REPO_PATH }}
+          IAC_OUTPUTS_BUCKET: ${{ vars.IAC_OUTPUTS_BUCKET }}
+        run: |
+          if [ "${EVENT_NAME:-}" = "pull_request" ] && [ "${ENABLE_PR_WIF:-}" != "true" ]; then
+            msg="Pull request auth is off by default. Set ENABLE_PR_WIF=true only after adding refs/pull/* and a read-only identity in 00-bootstrap."
+            echo "::warning::${msg}"
+            echo "${msg}" >> "$GITHUB_STEP_SUMMARY"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          missing=()
+          for var_name in GCP_WIF_PROVIDER GCP_WIF_SERVICE_ACCOUNT; do
+            val="${!var_name:-}"
+            if [ -z "${val//[[:space:]]/}" ]; then
+              missing+=("$var_name")
+            fi
+          done
+          if [ -z "${DATAFORM_REPO_PATH//[[:space:]]/}" ] && [ -z "${IAC_OUTPUTS_BUCKET//[[:space:]]/}" ]; then
+            missing+=("IAC_OUTPUTS_BUCKET or DATAFORM_REPO_PATH")
+          fi
+          if [ "${#missing[@]}" -eq 3 ]; then
+            missing_csv="$(IFS=', '; echo "${missing[*]}")"
+            msg="Skipping Dataform compilation dry-run: missing required variables (${missing_csv}) in the 'dev' environment."
+            echo "::warning::${msg}"
+            echo "${msg}" >> "$GITHUB_STEP_SUMMARY"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          elif [ "${#missing[@]}" -gt 0 ]; then
+            missing_csv="$(IFS=', '; echo "${missing[*]}")"
+            echo "::error::Incomplete Dataform dry-run configuration in the 'dev' environment; missing required variable(s): ${missing_csv}."
+            exit 1
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check_vars.outputs.ready == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        if: steps.check_vars.outputs.ready == 'true'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        if: steps.check_vars.outputs.ready == 'true'
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_WIF_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      - name: Set up Google Cloud SDK
+        if: steps.check_vars.outputs.ready == 'true' && vars.IAC_OUTPUTS_BUCKET != ''
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Resolve runtime outputs from GCS
+        id: sync_outputs
+        if: steps.check_vars.outputs.ready == 'true' && vars.IAC_OUTPUTS_BUCKET != ''
+        env:
+          IAC_OUTPUTS_BUCKET: ${{ vars.IAC_OUTPUTS_BUCKET }}
+          CLOUDSDK_AUTH_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          if [[ ! "${IAC_OUTPUTS_BUCKET}" =~ ^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$ ]]; then
+            echo "::error::Invalid IAC_OUTPUTS_BUCKET" >&2
+            exit 1
+          fi
+          python3 scripts/sync-medallion-env.py --env dev \
+            --from-gcs "gs://${IAC_OUTPUTS_BUCKET}/dev/foundation-outputs.json" \
+            --github-output
+
+      - name: Compile Dataform repository via REST API
+        if: steps.check_vars.outputs.ready == 'true'
+        env:
+          DATAFORM_REPO_PATH: ${{ vars.DATAFORM_REPO_PATH || steps.sync_outputs.outputs.dataform_repo_path }}
+          GCP_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          PII_MASKED_POLICY_TAG: ${{ vars.PII_MASKED_POLICY_TAG || steps.sync_outputs.outputs.pii_masked_policy_tag }}
+          PII_RESTRICTED_POLICY_TAG: ${{ vars.PII_RESTRICTED_POLICY_TAG || steps.sync_outputs.outputs.pii_restricted_policy_tag }}
+          BRONZE_PROJECT: ${{ vars.BRONZE_PROJECT || steps.sync_outputs.outputs.bronze_project }}
+          SILVER_PROJECT: ${{ vars.SILVER_PROJECT || steps.sync_outputs.outputs.silver_project }}
+          GOLD_PROJECT: ${{ vars.GOLD_PROJECT || steps.sync_outputs.outputs.gold_project }}
+        run: |
+          python3 - << 'EOF'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+
+          repo_path = os.environ["DATAFORM_REPO_PATH"].strip().strip("/")
+          if not re.fullmatch(
+              r"projects/[A-Za-z0-9-]+/locations/[A-Za-z0-9-]+/repositories/[A-Za-z0-9_-]+",
+              repo_path,
+          ):
+              raise SystemExit(f"Invalid DATAFORM_REPO_PATH: {repo_path!r}")
+
+          token = os.environ["GCP_ACCESS_TOKEN"].strip()
+          if not token:
+              raise SystemExit("Missing GCP_ACCESS_TOKEN from google-github-actions/auth.")
+
+          git_commitish = (
+              os.environ.get("GITHUB_HEAD_REF")
+              or os.environ.get("GITHUB_REF_NAME")
+              or "main"
+          )
+
+          code_vars = {}
+          pii_masked = os.environ.get("PII_MASKED_POLICY_TAG", "").strip()
+          pii_restricted = os.environ.get("PII_RESTRICTED_POLICY_TAG", "").strip()
+          if bool(pii_masked) != bool(pii_restricted):
+              missing = "PII_RESTRICTED_POLICY_TAG" if pii_masked else "PII_MASKED_POLICY_TAG"
+              raise SystemExit(
+                  f"Partial PII policy tag configuration: {missing} must be set alongside its companion tag."
+              )
+          if pii_masked and pii_restricted:
+              code_vars["pii_masked_policy_tag"] = pii_masked
+              code_vars["pii_restricted_policy_tag"] = pii_restricted
+              code_vars["pii_policy_tag"] = pii_masked
+              code_vars["allow_untagged_pii"] = "false"
+
+          for env_key, var_key in (
+              ("BRONZE_PROJECT", "bronze_project"),
+              ("SILVER_PROJECT", "silver_project"),
+              ("GOLD_PROJECT", "gold_project"),
+          ):
+              val = os.environ.get(env_key, "").strip()
+              if val:
+                  code_vars[var_key] = val
+
+          payload_obj = {"gitCommitish": git_commitish}
+          code_config = {}
+          silver_project = os.environ.get("SILVER_PROJECT", "").strip()
+          if silver_project:
+              code_config["defaultDatabase"] = silver_project
+          if code_vars:
+              code_config["vars"] = code_vars
+          if code_config:
+              payload_obj["codeCompilationConfig"] = code_config
+
+          url = f"https://dataform.googleapis.com/v1/{repo_path}/compilationResults"
+          payload = json.dumps(payload_obj).encode("utf-8")
+          request = urllib.request.Request(
+              url,
+              data=payload,
+              method="POST",
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Content-Type": "application/json",
+              },
+          )
+
+          try:
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  result = json.loads(response.read().decode("utf-8"))
+          except urllib.error.HTTPError as exc:
+              error_body = exc.read().decode("utf-8", errors="replace")
+              print(f"Dataform compilation API failed (HTTP {exc.code}): {error_body}", file=sys.stderr)
+              raise SystemExit(1) from exc
+
+          print(f"Compilation result: {result.get('name', '<unknown>')}")
+          print(f"Resolved commit SHA: {result.get('resolvedGitCommitSha', '<unknown>')}")
+          print(f"Dataform Core version: {result.get('dataformCoreVersion', '<unknown>')}")
+
+          errors = result.get("compilationErrors") or []
+          if errors:
+              print(f"Dataform returned {len(errors)} compilation error(s):", file=sys.stderr)
+              for err in errors:
+                  path = err.get("path", "<unknown>")
+                  message = err.get("message", "<no error message>")
+                  print(f"  - {path}: {message}", file=sys.stderr)
+              raise SystemExit(1)
+
+          print("Dataform compilation succeeded with zero errors.")
+          EOF

@@ -1,0 +1,32 @@
+config {
+  type: "view",
+  database: bu_helpers.resolveBuTarget("shared_curated_project", "shared_curated_dataset").database,
+  schema: bu_helpers.resolveBuTarget("shared_curated_project", "shared_curated_dataset").schema,
+  disabled: !bu_helpers.resolveBuTarget("shared_curated_project", "shared_curated_dataset").enabled,
+  tags: ["consumption", "shared_kpi"],
+  description: "Company-wide daily revenue KPI view with zero PII for multi-BU consumption via BigQuery sharing or Authorized Datasets.",
+  columns: {
+    order_date: "Order calendar date.",
+    currency_code: "ISO 4217 currency code.",
+    total_orders: "Aggregated completed order count for the date and currency.",
+    total_gross_revenue: "Aggregated gross order revenue before discounts.",
+    total_discounts: "Aggregated discount total applied to orders.",
+    total_tax: "Aggregated tax total collected.",
+    total_net_revenue: "Aggregated net order revenue after discounts.",
+    avg_order_value: "Average net revenue per completed order."
+  }
+}
+
+SELECT
+  order_date,
+  currency_code,
+  SUM(order_count) AS total_orders,
+  SUM(gross_revenue) AS total_gross_revenue,
+  SUM(discount_total) AS total_discounts,
+  SUM(tax_total) AS total_tax,
+  SUM(net_revenue) AS total_net_revenue,
+  SAFE_DIVIDE(SUM(net_revenue), NULLIF(SUM(order_count), 0)) AS avg_order_value
+FROM ${ref("mart_daily_revenue")}
+GROUP BY
+  order_date,
+  currency_code
